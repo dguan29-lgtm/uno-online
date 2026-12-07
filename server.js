@@ -9,6 +9,9 @@ const PORT = process.env.PORT || 3000;
 const MAX_PLAYERS = 8;
 const CHALLENGE_MS = 12000;
 
+const BOT_POOL = ['Nova', 'Atlas', 'Pixel', 'Echo', 'Vega', 'Milo', 'Zoe'];
+const ALLOWED_EMOJIS = new Set(['😎', '😂', '😱', '😈', '😭', '🎉', '🔥', '⏰', '👍', '🤨']);
+
 const app = express();
 app.use(express.static(path.join(__dirname, 'public')));
 const server = http.createServer(app);
@@ -26,12 +29,42 @@ function roomCode() {
 
 function pid() { return crypto.randomBytes(6).toString('hex'); }
 
-function getPlayer(room, socketId) {
-  return room.players.find(p => p.sid === socketId);
+function sanitizeRules(raw = {}) {
+  const turnTimeSec = [0, 15, 25, 40].includes(Number(raw.turnTimeSec)) ? Number(raw.turnTimeSec) : 25;
+  return {
+    stacking: !!raw.stacking,
+    jumpIn: !!raw.jumpIn,
+    drawToMatch: !!raw.drawToMatch,
+    turnTimeSec,
+  };
 }
 
 function publicPlayer(p) {
-  return { id: p.id, name: p.name, connected: p.connected, score: p.score, host: p.host };
+  return {
+    id: p.id,
+    name: p.name,
+    connected: p.connected,
+    score: p.score,
+    host: p.host,
+    isBot: !!p.isBot,
+  };
+}
+
+function nextBotName(room) {
+  const used = new Set(room.players.map(p => p.name));
+  for (const base of BOT_POOL) {
+    const candidate = `🤖 ${base}`;
+    if (!used.has(candidate)) return candidate;
+  }
+  return `🤖 Bot-${room.players.length + 1}`;
+}
+
+function emitReaction(room, playerId, emoji) {
+  for (const p of room.players) {
+    if (!p.isBot && p.connected && p.sid) {
+      io.to(p.sid).emit('emoji', { pid: playerId, emoji });
+    }
+  }
 }
 
 function gameView(room, p) {
@@ -40,6 +73,7 @@ function gameView(room, p) {
     phase: room.phase,
     code: room.code,
     you: p.id,
+    rules: room.rules,
     players: room.players.map(publicPlayer),
     host: room.players.find(x => x.host)?.id,
   };
@@ -52,20 +86,38 @@ function gameView(room, p) {
   view.currentColor = g.currentColor;
   view.hand = g.hands[p.id] || [];
   view.handCounts = room.players.map(x => ({
-    id: x.id, name: x.name, count: (g.hands[x.id] || []).length,
-    connected: x.connected, vulnerable: !!g.vulnerable[x.id],
+    id: x.id,
+    name: x.name,
+    isBot: !!x.isBot,
+    count: (g.hands[x.id] || []).length,
+    connected: x.connected,
+    vulnerable: !!g.vulnerable[x.id],
     unoShout: (g.hands[x.id] || []).length === 1 && !g.vulnerable[x.id],
   }));
   view.awaitColor = g.awaitColor;
   view.drewCardId = g.drewCardId;
   view.deckCount = g.deck.length;
+  view.pendingDraw = g.pendingDraw || 0;
+  view.pendingDrawType = g.pendingDrawType || null;
+  view.turnDeadline = room.turnDeadline || 0;
   view.challenge = g.challenge
     ? { attacker: g.challenge.attacker, victim: g.challenge.victim, deadline: room.challengeDeadline }
     : null;
   view.winner = g.winner;
   view.winScore = g.winScore;
-  view.log = g.log.slice(-8).map(e =>
-    ((e.w ? nm(e.w) + ' ' : '') + e.m).replace('{X}', e.x ? nm(e.x) : ''));
+  view.stats = g.stats || {};
+  view.lastEvent = g.lastEvent || null;
+  const recentLogs = g.log.slice(-10);
+  view.log = recentLogs.map(e =>
+    ((e.w ? nm(e.w) + ' ' : '') + e.m).replace('{X}', e.x ? nm(e.x) : '')
+  );
+  view.logEntries = recentLogs.map(e => ({
+    w: e.w || null,
+    wName: e.w ? nm(e.w) : '',
+    xName: e.x ? nm(e.x) : '',
+    m: e.m,
+    en: e.en || e.m,
+  }));
   view.vulnerableSelf = !!g.vulnerable[p.id];
   view.unoDeclaredSelf = !!g.unoDeclared[p.id];
   return view;
@@ -73,38 +125,112 @@ function gameView(room, p) {
 
 function broadcast(room) {
   for (const p of room.players) {
-    if (p.connected && p.sid) io.to(p.sid).emit('state', gameView(room, p));
+    if (!p.isBot && p.connected && p.sid) {
+      io.to(p.sid).emit('state', gameView(room, p));
+    }
   }
   scheduleAuto(room);
 }
 
-// 行动后公共处理：质疑计时、胜负结算
+function armTurnTimer(room) {
+  clearTimeout(room.turnTimer);
+  room.turnDeadline = 0;
+  const g = room.game;
+  if (!g || g.winner || g.challenge || !room.rules.turnTimeSec) return;
+  const busy = g.awaitColor || E.turnPid(g);
+  const p = room.players.find(x => x.id === busy);
+  if (!p || p.isBot || !p.connected) return;
+  const ms = room.rules.turnTimeSec * 1000;
+  room.turnDeadline = Date.now() + ms;
+  room.turnTimer = setTimeout(() => {
+    room.turnTimer = null;
+    if (!room.game || room.game.winner) return;
+    const nowBusy = room.game.awaitColor || E.turnPid(room.game);
+    if (nowBusy === busy) {
+      E.autoAct(room.game, busy);
+      postAction(room);
+      broadcast(room);
+    }
+  }, ms + 300);
+}
+
+// 行动后公共处理：质疑计时、回合计时、胜负结算
 function postAction(room) {
   const g = room.game;
-  if (g && g.challenge) armChallengeTimer(room); else clearTimeout(room.challengeTimer);
+  clearTimeout(room.autoTimer);
+  room.autoTimer = null;
+  clearTimeout(room.botCatchTimer);
+  room.botCatchTimer = null;
+
+  if (g && g.challenge) {
+    clearTimeout(room.turnTimer);
+    room.turnDeadline = 0;
+    armChallengeTimer(room);
+  } else {
+    clearTimeout(room.challengeTimer);
+    armTurnTimer(room);
+  }
+
   if (g && g.winner) {
     room.phase = 'over';
     const w = room.players.find(p => p.id === g.winner);
     if (w) w.score += g.winScore;
-    clearTimeout(room.challengeTimer);
+    cleanupTimers(room);
   }
 }
 
-// 断线玩家托管：若轮到 TA（或需选色/被质疑），自动行动
+// AI 机器人思考与断线玩家托管调度
 function scheduleAuto(room) {
   const g = room.game;
   if (!g || g.winner) return;
+
+  // 若场上有忘喊 UNO 的玩家且存在 AI，给人类 2 秒补救窗口后 AI 尝试抓 UNO
+  const vulnIds = Object.keys(g.vulnerable || {});
+  const bots = room.players.filter(x => x.isBot);
+  if (vulnIds.length > 0 && bots.length > 0 && !room.botCatchTimer) {
+    const catcher = bots.find(b => !vulnIds.includes(b.id));
+    const target = vulnIds.find(id => !catcher || id !== catcher.id);
+    if (catcher && target) {
+      room.botCatchTimer = setTimeout(() => {
+        room.botCatchTimer = null;
+        if (!room.game || room.game.winner || !room.game.vulnerable[target]) return;
+        if (Math.random() < 0.72) {
+          const r = E.catchUno(room.game, catcher.id, target);
+          if (r.ok) {
+            emitReaction(room, catcher.id, '😎');
+            postAction(room);
+            broadcast(room);
+          }
+        }
+      }, 2100 + Math.floor(Math.random() * 800));
+    }
+  }
+
   const busy = g.awaitColor || (g.challenge && g.challenge.victim) || E.turnPid(g);
   const p = room.players.find(x => x.id === busy);
-  if (!p || p.connected || room.autoTimer) return;
-  room.autoTimer = setTimeout(() => {
-    room.autoTimer = null;
-    if (!g.winner && room.players.includes(p) && !p.connected) {
-      E.autoAct(g, p.id);
+  if (!p || room.autoTimer) return;
+
+  if (p.isBot) {
+    const delay = 720 + Math.floor(Math.random() * 420);
+    room.autoTimer = setTimeout(() => {
+      room.autoTimer = null;
+      if (!room.game || room.game.winner || !room.players.includes(p)) return;
+      const res = E.botStep(room.game, p.id);
+      if (res.acted) {
+        if (res.emoji) emitReaction(room, p.id, res.emoji);
+        postAction(room);
+        broadcast(room);
+      }
+    }, delay);
+  } else if (!p.connected) {
+    room.autoTimer = setTimeout(() => {
+      room.autoTimer = null;
+      if (!room.game || room.game.winner || !room.players.includes(p) || p.connected) return;
+      E.autoAct(room.game, p.id);
       postAction(room);
       broadcast(room);
-    }
-  }, 1600);
+    }, 1500);
+  }
 }
 
 function armChallengeTimer(room) {
@@ -113,7 +239,8 @@ function armChallengeTimer(room) {
   room.challengeTimer = setTimeout(() => {
     const g = room.game;
     if (g && g.challenge) {
-      E.resolveChallenge(g, g.challenge.victim, false); // 超时视为接受
+      E.resolveChallenge(g, g.challenge.victim, false);
+      postAction(room);
       broadcast(room);
     }
   }, CHALLENGE_MS + 500);
@@ -127,27 +254,71 @@ function handleResult(room, res) {
   return null;
 }
 
-function cleanup(room) {
+function cleanupTimers(room) {
   clearTimeout(room.autoTimer);
+  clearTimeout(room.botCatchTimer);
   clearTimeout(room.challengeTimer);
+  clearTimeout(room.turnTimer);
+  room.autoTimer = null;
+  room.botCatchTimer = null;
+  room.challengeTimer = null;
+  room.turnTimer = null;
+  room.turnDeadline = 0;
+}
+
+function hasConnectedHuman(room) {
+  return room.players.some(p => !p.isBot && p.connected);
+}
+
+function hasAnyHuman(room) {
+  return room.players.some(p => !p.isBot);
 }
 
 io.on('connection', (socket) => {
   let room = null;
   let me = null;
+  let lastEmojiAt = 0;
 
   const reply = (cb, obj) => { if (typeof cb === 'function') cb(obj); };
 
-  socket.on('createRoom', ({ name } = {}, cb) => {
-    name = String(name || '').trim().slice(0, 12);
+  socket.on('createRoom', ({ name, rules, quickSolo, botCount } = {}, cb) => {
+    name = String(name || '').trim().slice(0, 14);
     if (!name) return reply(cb, { ok: false, error: '请输入昵称' });
     const code = roomCode();
     const r = {
-      code, phase: 'lobby', game: null,
-      players: [], autoTimer: null, challengeTimer: null, challengeDeadline: 0,
+      code,
+      phase: 'lobby',
+      game: null,
+      rules: sanitizeRules(rules),
+      players: [],
+      autoTimer: null,
+      botCatchTimer: null,
+      challengeTimer: null,
+      turnTimer: null,
+      challengeDeadline: 0,
+      turnDeadline: 0,
     };
-    const p = { id: pid(), sid: socket.id, name, connected: true, score: 0, host: true };
+    const p = { id: pid(), sid: socket.id, name, connected: true, score: 0, host: true, isBot: false };
     r.players.push(p);
+
+    if (quickSolo) {
+      const nBots = Math.max(1, Math.min(5, Number(botCount) || 3));
+      for (let i = 0; i < nBots; i++) {
+        r.players.push({
+          id: pid(),
+          sid: null,
+          name: nextBotName(r),
+          connected: true,
+          score: 0,
+          host: false,
+          isBot: true,
+        });
+      }
+      r.phase = 'playing';
+      r.game = E.createGame(r.players.map(x => x.id), r.rules);
+      postAction(r);
+    }
+
     rooms.set(code, r);
     room = r; me = p;
     reply(cb, { ok: true, code, you: p.id });
@@ -156,39 +327,79 @@ io.on('connection', (socket) => {
 
   socket.on('joinRoom', ({ code, name } = {}, cb) => {
     code = String(code || '').trim().toUpperCase();
-    name = String(name || '').trim().slice(0, 12);
+    name = String(name || '').trim().slice(0, 14);
     const r = rooms.get(code);
     if (!r) return reply(cb, { ok: false, error: '房间不存在' });
     if (!name) return reply(cb, { ok: false, error: '请输入昵称' });
 
-    // 断线重连：同名玩家恢复
-    const old = r.players.find(p => p.name === name);
+    // 断线重连：同名真人玩家恢复
+    const old = r.players.find(p => !p.isBot && p.name === name);
     if (old && !old.connected) {
       old.sid = socket.id;
       old.connected = true;
+      if (!r.players.some(x => !x.isBot && x.host && x.connected)) old.host = true;
       room = r; me = old;
       reply(cb, { ok: true, code, you: old.id, rejoined: true });
+      armTurnTimer(r);
       return broadcast(r);
     }
-    if (old) return reply(cb, { ok: false, error: '昵称已被占用' });
+    if (r.players.some(p => p.name === name)) return reply(cb, { ok: false, error: '昵称已被占用' });
     if (r.phase !== 'lobby') return reply(cb, { ok: false, error: '游戏已开始，无法加入' });
     if (r.players.length >= MAX_PLAYERS) return reply(cb, { ok: false, error: '房间已满（最多8人）' });
 
-    const p = { id: pid(), sid: socket.id, name, connected: true, score: 0, host: false };
+    const p = { id: pid(), sid: socket.id, name, connected: true, score: 0, host: false, isBot: false };
     r.players.push(p);
     room = r; me = p;
     reply(cb, { ok: true, code, you: p.id });
     broadcast(r);
   });
 
+  socket.on('addBot', (cb) => {
+    if (!room || !me || !me.host) return reply(cb, { ok: false, error: '只有房主可以添加 AI' });
+    if (room.phase !== 'lobby') return reply(cb, { ok: false, error: '只能在准备大厅添加 AI' });
+    if (room.players.length >= MAX_PLAYERS) return reply(cb, { ok: false, error: '房间已满（最多8人）' });
+    room.players.push({
+      id: pid(),
+      sid: null,
+      name: nextBotName(room),
+      connected: true,
+      score: 0,
+      host: false,
+      isBot: true,
+    });
+    reply(cb, { ok: true });
+    broadcast(room);
+  });
+
+  socket.on('removeBot', ({ botId } = {}, cb) => {
+    if (!room || !me || !me.host) return reply(cb, { ok: false, error: '只有房主可以移除 AI' });
+    if (room.phase !== 'lobby') return reply(cb, { ok: false, error: '只能在准备大厅移除 AI' });
+    const target = botId
+      ? room.players.find(p => p.isBot && p.id === botId)
+      : [...room.players].reverse().find(p => p.isBot);
+    if (!target) return reply(cb, { ok: false, error: '没有可移除的 AI' });
+    room.players = room.players.filter(p => p !== target);
+    reply(cb, { ok: true });
+    broadcast(room);
+  });
+
+  socket.on('updateRules', (rules = {}, cb) => {
+    if (!room || !me || !me.host) return reply(cb, { ok: false, error: '只有房主可以修改规则' });
+    if (room.phase !== 'lobby') return reply(cb, { ok: false, error: '对局中无法修改规则' });
+    room.rules = sanitizeRules(Object.assign({}, room.rules, rules));
+    reply(cb, { ok: true, rules: room.rules });
+    broadcast(room);
+  });
+
   socket.on('startGame', (cb) => {
     if (!room || !me || !me.host) return reply(cb, { ok: false, error: '只有房主可以开始' });
-    const active = room.players.filter(p => p.connected);
-    if (room.players.length < 2 || active.length < 2) return reply(cb, { ok: false, error: '至少需要2名玩家' });
-    cleanup(room);
-    room.players = active; // 不在线的不参与本局
+    const active = room.players.filter(p => p.connected || p.isBot);
+    if (active.length < 2) return reply(cb, { ok: false, error: '至少需要2名玩家（可添加 AI 陪玩）' });
+    cleanupTimers(room);
+    room.players = active;
     room.phase = 'playing';
-    room.game = E.createGame(active.map(p => p.id));
+    room.game = E.createGame(active.map(p => p.id), room.rules);
+    postAction(room);
     reply(cb, { ok: true });
     broadcast(room);
   });
@@ -196,14 +407,35 @@ io.on('connection', (socket) => {
   socket.on('restart', (cb) => {
     if (!room || !me || !me.host) return reply(cb, { ok: false, error: '只有房主可以操作' });
     if (room.phase !== 'over') return reply(cb, { ok: false, error: '本局还未结束' });
-    const active = room.players.filter(p => p.connected);
+    const active = room.players.filter(p => p.connected || p.isBot);
     if (active.length < 2) return reply(cb, { ok: false, error: '玩家不足' });
-    cleanup(room);
+    cleanupTimers(room);
     room.players = active;
     room.phase = 'playing';
-    room.game = E.createGame(active.map(p => p.id));
+    room.game = E.createGame(active.map(p => p.id), room.rules);
+    postAction(room);
     reply(cb, { ok: true });
     broadcast(room);
+  });
+
+  socket.on('backToLobby', (cb) => {
+    if (!room || !me || !me.host) return reply(cb, { ok: false, error: '只有房主可以操作' });
+    cleanupTimers(room);
+    room.players = room.players.filter(p => p.connected || p.isBot);
+    room.phase = 'lobby';
+    room.game = null;
+    reply(cb, { ok: true });
+    broadcast(room);
+  });
+
+  socket.on('sendEmoji', ({ emoji } = {}, cb) => {
+    if (!room || !me) return reply(cb, { ok: false });
+    const now = Date.now();
+    if (now - lastEmojiAt < 650) return reply(cb, { ok: false });
+    if (!ALLOWED_EMOJIS.has(emoji)) return reply(cb, { ok: false });
+    lastEmojiAt = now;
+    emitReaction(room, me.id, emoji);
+    reply(cb, { ok: true });
   });
 
   const act = (cb, fn) => {
@@ -240,30 +472,56 @@ io.on('connection', (socket) => {
   function doLeave(voluntary) {
     if (!room || !me) return;
     const r = room;
-    // 游戏进行中离开一律按断线处理（保留座位可重连，轮到自动托管）
-    const inGame = r.phase === 'playing' && r.game && !r.game.winner && r.game.order.includes(me.id);
-    if (!inGame) {
-      r.players = r.players.filter(p => p !== me);
-      if (r.players.length === 0) {
-        cleanup(r);
+    const inGame = !voluntary && r.phase === 'playing' && r.game && !r.game.winner && r.game.order.includes(me.id);
+
+    if (voluntary && r.phase === 'playing') {
+      // 主动退出正在进行的单人 AI 局时，若房间已无其他真人，直接销毁房间，避免残留
+      me.connected = false;
+      me.sid = null;
+      if (!hasConnectedHuman(r)) {
+        cleanupTimers(r);
         rooms.delete(r.code);
-      } else if (!r.players.some(p => p.host)) {
-        const np = r.players.find(p => p.connected) || r.players[0];
-        np.host = true;
+        room = null; me = null;
+        return;
+      }
+    } else if (!inGame) {
+      r.players = r.players.filter(p => p !== me);
+      if (!hasAnyHuman(r) || r.players.length === 0) {
+        cleanupTimers(r);
+        rooms.delete(r.code);
+        room = null; me = null;
+        return;
       }
     } else {
       me.connected = false;
       me.sid = null;
-      if (!r.players.some(p => p.host && p.connected)) {
-        const np = r.players.find(p => p.connected);
-        if (np) np.host = true;
+      if (!hasConnectedHuman(r)) {
+        // 所有真人暂时断线：若 90 秒内无人重连则回收房间
+        setTimeout(() => {
+          if (rooms.has(r.code) && !hasConnectedHuman(r)) {
+            cleanupTimers(r);
+            rooms.delete(r.code);
+          }
+        }, 90000);
       }
     }
+
+    // 确保房主始终在真人玩家身上
+    if (!r.players.some(p => !p.isBot && p.host && p.connected)) {
+      for (const p of r.players) p.host = false;
+      const nextHost = r.players.find(p => !p.isBot && p.connected) || r.players.find(p => !p.isBot);
+      if (nextHost) nextHost.host = true;
+    }
+
     room = null; me = null;
     broadcast(r);
   }
 });
 
-server.listen(PORT, () => {
-  console.log(`UNO server running: http://localhost:${PORT}`);
-});
+if (require.main === module) {
+  server.listen(PORT, () => {
+    console.log(`UNO server running: http://localhost:${PORT}`);
+  });
+}
+
+module.exports = { app, server, io };
